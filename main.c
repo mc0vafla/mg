@@ -248,7 +248,7 @@ static gpointer load_worker_thread(gpointer user_data) {
 
     GdkPixbufAnimation *anim = gdk_pixbuf_animation_new_from_file(job->path, &err);
     if (!anim) {
-        g_printerr("Ошибка загрузки: %s\n", err ? err->message : "неизвестная ошибка");
+        g_printerr("Load error: %s\n", err ? err->message : "unknown error");
         if (err) g_error_free(err);
         g_free(job->path);
         g_free(job);
@@ -433,7 +433,7 @@ static void setup_video(App *app, const char *path) {
     GstElement *sink = gst_element_factory_make("gtksink", "sink");
 
     if (!app->pipeline || !sink) {
-        g_printerr("Не удалось инициализировать GStreamer (нужен gst-plugins-good/base)\n");
+        g_printerr("Failed to initialize GStreamer (gst-plugins-good/base required)\n");
         g_free(uri);
         return;
     }
@@ -480,7 +480,7 @@ int main(int argc, char *argv[]) {
     setlocale(LC_ALL, "");
 
     if (argc < 2) {
-        g_printerr("Использование: %s <файл>\n", argv[0]);
+        g_printerr("Usage: %s <file>\n", argv[0]);
         return 1;
     }
 
