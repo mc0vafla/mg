@@ -13,8 +13,15 @@ typedef struct {
     GtkWidget *video_area;
 
     GMutex lock;
-    GdkPixbuf *orig_pixbuf;
+    GThread *load_thread;
+    guint idle_id;
+    guint bus_watch_id;
+
+    cairo_surface_t *cached_surface;
+    GdkPixbuf *pending_pixbuf;
     GdkPixbufAnimation *anim;
+    int orig_w;
+    int orig_h;
     gboolean is_anim;
     gboolean is_video;
     gboolean closing;
@@ -28,6 +35,7 @@ typedef struct {
     gboolean dragging;
     double drag_last_x;
     double drag_last_y;
+    GdkCursor *grab_cursor;
 
     GstElement *pipeline;
 } App;
@@ -37,12 +45,12 @@ typedef struct {
     char *path;
 } LoadJob;
 
-static gboolean is_webm(const char *path) {
+static inline gboolean is_webm(const char *path) {
     const char *ext = strrchr(path, '.');
     return ext && g_ascii_strcasecmp(ext, ".webm") == 0;
 }
 
-static double compute_fit_scale(int orig_w, int orig_h, int area_w, int area_h) {
+static inline double compute_fit_scale(int orig_w, int orig_h, int area_w, int area_h) {
     if (orig_w <= 0 || orig_h <= 0 || area_w <= 1 || area_h <= 1) return 1.0;
     double rw = (double)area_w / orig_w;
     double rh = (double)area_h / orig_h;
@@ -50,33 +58,36 @@ static double compute_fit_scale(int orig_w, int orig_h, int area_w, int area_h) 
     return (s > 1.0) ? 1.0 : s;
 }
 
-static double compute_scale_locked(App *app, int area_w, int area_h) {
-    if (!app->orig_pixbuf) return 1.0;
-    if (app->zoom > 0.0) return app->zoom;
-    int ow = gdk_pixbuf_get_width(app->orig_pixbuf);
-    int oh = gdk_pixbuf_get_height(app->orig_pixbuf);
-    return compute_fit_scale(ow, oh, area_w, area_h);
+static inline void get_area_size_locked(App *app, GtkWidget *widget, int *out_w, int *out_h) {
+    int w = widget ? gtk_widget_get_allocated_width(widget) : app->win_w;
+    int h = widget ? gtk_widget_get_allocated_height(widget) : app->win_h;
+    *out_w = (w > 1) ? w : app->win_w;
+    *out_h = (h > 1) ? h : app->win_h;
 }
 
-static void clamp_pan_locked(App *app, int area_w, int area_h, double scale) {
-    if (!app->orig_pixbuf) return;
-    int ow = gdk_pixbuf_get_width(app->orig_pixbuf);
-    int oh = gdk_pixbuf_get_height(app->orig_pixbuf);
+static inline double compute_scale_locked(const App *app, int area_w, int area_h) {
+    if (app->orig_w <= 0 || app->orig_h <= 0) return 1.0;
+    if (app->zoom > 0.0) return app->zoom;
+    return compute_fit_scale(app->orig_w, app->orig_h, area_w, area_h);
+}
 
-    double disp_w = ow * scale;
-    double disp_h = oh * scale;
+static inline void clamp_pan_locked(App *app, int area_w, int area_h, double scale) {
+    if (app->orig_w <= 0 || app->orig_h <= 0) return;
+
+    double disp_w = app->orig_w * scale;
+    double disp_h = app->orig_h * scale;
 
     double margin_x = (disp_w > 128.0) ? (disp_w * 0.5 - 64.0) : (disp_w * 0.5);
     if (margin_x < 0.0) margin_x = 0.0;
     double max_x = area_w * 0.5 + margin_x;
     if (app->pan_x < -max_x) app->pan_x = -max_x;
-    if (app->pan_x >  max_x) app->pan_x =  max_x;
+    else if (app->pan_x > max_x) app->pan_x = max_x;
 
     double margin_y = (disp_h > 128.0) ? (disp_h * 0.5 - 64.0) : (disp_h * 0.5);
     if (margin_y < 0.0) margin_y = 0.0;
     double max_y = area_h * 0.5 + margin_y;
     if (app->pan_y < -max_y) app->pan_y = -max_y;
-    if (app->pan_y >  max_y) app->pan_y =  max_y;
+    else if (app->pan_y > max_y) app->pan_y = max_y;
 }
 
 static void set_drag_cursor(App *app, gboolean grabbing) {
@@ -84,42 +95,39 @@ static void set_drag_cursor(App *app, gboolean grabbing) {
     GdkWindow *gdk_win = gtk_widget_get_window(app->window);
     if (!gdk_win) return;
 
-    GdkDisplay *display = gdk_window_get_display(gdk_win);
-    GdkCursor *cursor = grabbing
-        ? gdk_cursor_new_from_name(display, "grabbing")
-        : NULL;
-    gdk_window_set_cursor(gdk_win, cursor);
-    if (cursor) g_object_unref(cursor);
+    if (grabbing) {
+        if (!app->grab_cursor) {
+            app->grab_cursor = gdk_cursor_new_from_name(gdk_window_get_display(gdk_win), "grabbing");
+        }
+        gdk_window_set_cursor(gdk_win, app->grab_cursor);
+    } else {
+        gdk_window_set_cursor(gdk_win, NULL);
+    }
 }
 
-static void redraw_canvas(App *app) {
-    g_mutex_lock(&app->lock);
-    gboolean closing = app->closing;
-    GtkWidget *area = app->canvas_area;
-    g_mutex_unlock(&app->lock);
-
-    if (!closing && area) {
-        gtk_widget_queue_draw(area);
+static inline void redraw_canvas(App *app) {
+    if (!app->closing && app->canvas_area) {
+        gtk_widget_queue_draw(app->canvas_area);
     }
 }
 
 static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, App *app) {
     int area_w = gtk_widget_get_allocated_width(widget);
     int area_h = gtk_widget_get_allocated_height(widget);
-    if (area_w <= 1) area_w = app->win_w;
-    if (area_h <= 1) area_h = app->win_h;
 
     cairo_set_source_rgb(cr, 0.094, 0.094, 0.094);
     cairo_paint(cr);
 
     g_mutex_lock(&app->lock);
-    if (app->closing || !app->orig_pixbuf) {
+    if (area_w <= 1) area_w = app->win_w;
+    if (area_h <= 1) area_h = app->win_h;
+    if (app->closing || !app->cached_surface) {
         g_mutex_unlock(&app->lock);
         return TRUE;
     }
-    GdkPixbuf *orig = g_object_ref(app->orig_pixbuf);
-    int ow = gdk_pixbuf_get_width(orig);
-    int oh = gdk_pixbuf_get_height(orig);
+    cairo_surface_t *surf = cairo_surface_reference(app->cached_surface);
+    int ow = app->orig_w;
+    int oh = app->orig_h;
     double scale = compute_scale_locked(app, area_w, area_h);
     clamp_pan_locked(app, area_w, area_h, scale);
     double pan_x = app->pan_x;
@@ -133,37 +141,30 @@ static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, App *app) {
 
     cairo_save(cr);
     cairo_translate(cr, x, y);
-    cairo_scale(cr, scale, scale);
+    if (fabs(scale - 1.0) >= 1e-6) {
+        cairo_scale(cr, scale, scale);
+    }
     cairo_rectangle(cr, 0.0, 0.0, ow, oh);
     cairo_clip(cr);
 
-    gdk_cairo_set_source_pixbuf(cr, orig, 0.0, 0.0);
+    cairo_set_source_surface(cr, surf, 0.0, 0.0);
     cairo_pattern_t *pat = cairo_get_source(cr);
     if (pat) {
-        cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR);
+        cairo_pattern_set_filter(pat, fabs(scale - 1.0) < 1e-6 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
         cairo_pattern_set_extend(pat, CAIRO_EXTEND_NONE);
     }
 
     cairo_paint(cr);
     cairo_restore(cr);
 
-    g_object_unref(orig);
+    cairo_surface_destroy(surf);
     return TRUE;
 }
 
-static void set_zoom_at(App *app, double new_zoom, double focus_x, double focus_y) {
-    g_mutex_lock(&app->lock);
-    if (app->is_video || app->is_anim || !app->orig_pixbuf) {
-        g_mutex_unlock(&app->lock);
-        return;
-    }
-
-    int ow = gdk_pixbuf_get_width(app->orig_pixbuf);
-    int oh = gdk_pixbuf_get_height(app->orig_pixbuf);
-    int area_w = app->canvas_area ? gtk_widget_get_allocated_width(app->canvas_area) : app->win_w;
-    int area_h = app->canvas_area ? gtk_widget_get_allocated_height(app->canvas_area) : app->win_h;
-    if (area_w <= 1) area_w = app->win_w;
-    if (area_h <= 1) area_h = app->win_h;
+static void apply_zoom_at_locked(App *app, double new_zoom, double focus_x, double focus_y, int area_w, int area_h, gboolean *changed) {
+    double old_zoom = app->zoom;
+    double old_px = app->pan_x;
+    double old_py = app->pan_y;
 
     if (new_zoom <= 0.0) {
         app->zoom = 0.0;
@@ -174,37 +175,39 @@ static void set_zoom_at(App *app, double new_zoom, double focus_x, double focus_
         if (new_zoom > 32.0) new_zoom = 32.0;
 
         double old_scale = compute_scale_locked(app, area_w, area_h);
-        double old_left = (area_w - ow * old_scale) * 0.5 + app->pan_x;
-        double old_top  = (area_h - oh * old_scale) * 0.5 + app->pan_y;
+        double old_left = (area_w - app->orig_w * old_scale) * 0.5 + app->pan_x;
+        double old_top = (area_h - app->orig_h * old_scale) * 0.5 + app->pan_y;
 
         double img_x = (focus_x - old_left) / old_scale;
-        double img_y = (focus_y - old_top)  / old_scale;
+        double img_y = (focus_y - old_top) / old_scale;
 
         double new_left = focus_x - img_x * new_zoom;
-        double new_top  = focus_y - img_y * new_zoom;
+        double new_top = focus_y - img_y * new_zoom;
 
         app->zoom = new_zoom;
-        app->pan_x = new_left - (area_w - ow * new_zoom) * 0.5;
-        app->pan_y = new_top  - (area_h - oh * new_zoom) * 0.5;
+        app->pan_x = new_left - (area_w - app->orig_w * new_zoom) * 0.5;
+        app->pan_y = new_top - (area_h - app->orig_h * new_zoom) * 0.5;
         clamp_pan_locked(app, area_w, area_h, new_zoom);
     }
-    g_mutex_unlock(&app->lock);
 
-    redraw_canvas(app);
+    *changed = (app->zoom != old_zoom || app->pan_x != old_px || app->pan_y != old_py);
 }
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 static gboolean on_image_loaded_ui(gpointer user_data) {
-    LoadJob *job = user_data;
-    App *app = job->app;
+    App *app = user_data;
 
     g_mutex_lock(&app->lock);
+    app->idle_id = 0;
     gboolean closing = app->closing;
     gboolean is_anim = app->is_anim;
     GdkPixbufAnimation *anim = app->anim ? g_object_ref(app->anim) : NULL;
-    GdkPixbuf *orig = app->orig_pixbuf ? g_object_ref(app->orig_pixbuf) : NULL;
+    GdkPixbuf *pending = app->pending_pixbuf;
+    app->pending_pixbuf = NULL;
+    int ow = app->orig_w;
+    int oh = app->orig_h;
     g_mutex_unlock(&app->lock);
 
     if (!closing) {
@@ -220,24 +223,29 @@ static gboolean on_image_loaded_ui(gpointer user_data) {
                 aw > 1920 ? 1920 : (aw < 200 ? 200 : aw),
                 ah > 1080 ? 1080 : (ah < 200 ? 200 : ah));
             gtk_widget_show_all(app->window);
-        } else if (orig) {
-            int ow = gdk_pixbuf_get_width(orig);
-            int oh = gdk_pixbuf_get_height(orig);
+        } else if (pending) {
+            GdkWindow *gdk_win = app->window ? gtk_widget_get_window(app->window) : NULL;
+            cairo_surface_t *surf = gdk_cairo_surface_create_from_pixbuf(pending, 1, gdk_win);
+            g_object_unref(pending);
+            pending = NULL;
+
             int dw = ow > 1280 ? 1280 : (ow < 200 ? 200 : ow);
-            int dh = oh > 720  ? 720  : (oh < 200 ? 200 : oh);
-            gtk_window_resize(GTK_WINDOW(app->window), dw, dh);
+            int dh = oh > 720 ? 720 : (oh < 200 ? 200 : oh);
+
             g_mutex_lock(&app->lock);
+            if (app->cached_surface) cairo_surface_destroy(app->cached_surface);
+            app->cached_surface = surf;
             app->win_w = dw;
             app->win_h = dh;
             g_mutex_unlock(&app->lock);
+
+            gtk_window_resize(GTK_WINDOW(app->window), dw, dh);
             redraw_canvas(app);
         }
     }
 
     if (anim) g_object_unref(anim);
-    if (orig) g_object_unref(orig);
-    g_free(job->path);
-    g_free(job);
+    if (pending) g_object_unref(pending);
     return G_SOURCE_REMOVE;
 }
 
@@ -247,37 +255,44 @@ static gpointer load_worker_thread(gpointer user_data) {
     GError *err = NULL;
 
     GdkPixbufAnimation *anim = gdk_pixbuf_animation_new_from_file(job->path, &err);
+    g_free(job->path);
+    g_free(job);
+
     if (!anim) {
         g_printerr("Load error: %s\n", err ? err->message : "unknown error");
         if (err) g_error_free(err);
-        g_free(job->path);
-        g_free(job);
         return NULL;
     }
 
     gboolean is_static = gdk_pixbuf_animation_is_static_image(anim);
     GdkPixbuf *orig = is_static ? g_object_ref(gdk_pixbuf_animation_get_static_image(anim)) : NULL;
+    int ow = 0;
+    int oh = 0;
+    if (orig) {
+        ow = gdk_pixbuf_get_width(orig);
+        oh = gdk_pixbuf_get_height(orig);
+    }
 
     g_mutex_lock(&app->lock);
     if (app->closing) {
         g_mutex_unlock(&app->lock);
         if (orig) g_object_unref(orig);
         g_object_unref(anim);
-        g_free(job->path);
-        g_free(job);
         return NULL;
     }
 
     app->is_anim = !is_static;
+    app->orig_w = ow;
+    app->orig_h = oh;
     if (is_static) {
-        app->orig_pixbuf = orig;
+        app->pending_pixbuf = orig;
         g_object_unref(anim);
     } else {
         app->anim = anim;
     }
+    app->idle_id = g_idle_add(on_image_loaded_ui, app);
     g_mutex_unlock(&app->lock);
 
-    g_idle_add(on_image_loaded_ui, job);
     return NULL;
 }
 
@@ -289,10 +304,6 @@ static gboolean on_configure(GtkWidget *widget, GdkEventConfigure *event, App *a
     app->win_w = event->width;
     app->win_h = event->height;
     g_mutex_unlock(&app->lock);
-
-    if (!app->is_video) {
-        redraw_canvas(app);
-    }
     return FALSE;
 }
 
@@ -300,15 +311,15 @@ static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, App *app) {
     (void)widget;
     if (app->is_video || app->is_anim) return FALSE;
 
-    int area_w = app->canvas_area ? gtk_widget_get_allocated_width(app->canvas_area) : app->win_w;
-    int area_h = app->canvas_area ? gtk_widget_get_allocated_height(app->canvas_area) : app->win_h;
-    if (area_w <= 1) area_w = app->win_w;
-    if (area_h <= 1) area_h = app->win_h;
-
+    gboolean changed = FALSE;
     g_mutex_lock(&app->lock);
+    if (!app->cached_surface) {
+        g_mutex_unlock(&app->lock);
+        return FALSE;
+    }
+    int area_w = 0, area_h = 0;
+    get_area_size_locked(app, app->canvas_area, &area_w, &area_h);
     double cur = compute_scale_locked(app, area_w, area_h);
-    g_mutex_unlock(&app->lock);
-
     double factor = 1.15;
     double next = cur;
 
@@ -319,11 +330,18 @@ static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, App *app) {
     } else if (event->direction == GDK_SCROLL_SMOOTH) {
         double dx = 0.0, dy = 0.0;
         gdk_event_get_scroll_deltas((GdkEvent *)event, &dx, &dy);
-        if (dy < 0.0) next = cur * pow(factor, -dy);
+        if (dy == -1.0) next = cur * factor;
+        else if (dy == 1.0) next = cur / factor;
+        else if (dy < 0.0) next = cur * pow(factor, -dy);
         else if (dy > 0.0) next = cur / pow(factor, dy);
     }
 
-    set_zoom_at(app, next, event->x, event->y);
+    if (next != cur) {
+        apply_zoom_at_locked(app, next, event->x, event->y, area_w, area_h, &changed);
+    }
+    g_mutex_unlock(&app->lock);
+
+    if (changed) redraw_canvas(app);
     return TRUE;
 }
 
@@ -359,20 +377,21 @@ static gboolean on_motion_notify(GtkWidget *widget, GdkEventMotion *event, App *
     double dy = event->y - app->drag_last_y;
     app->drag_last_x = event->x;
     app->drag_last_y = event->y;
-
-    int area_w = app->canvas_area ? gtk_widget_get_allocated_width(app->canvas_area) : app->win_w;
-    int area_h = app->canvas_area ? gtk_widget_get_allocated_height(app->canvas_area) : app->win_h;
-    if (area_w <= 1) area_w = app->win_w;
-    if (area_h <= 1) area_h = app->win_h;
+    if (dx == 0.0 && dy == 0.0) return TRUE;
 
     g_mutex_lock(&app->lock);
+    int area_w = 0, area_h = 0;
+    get_area_size_locked(app, app->canvas_area, &area_w, &area_h);
     double scale = compute_scale_locked(app, area_w, area_h);
+    double old_px = app->pan_x;
+    double old_py = app->pan_y;
     app->pan_x += dx;
     app->pan_y += dy;
     clamp_pan_locked(app, area_w, area_h, scale);
+    gboolean changed = (app->pan_x != old_px || app->pan_y != old_py);
     g_mutex_unlock(&app->lock);
 
-    redraw_canvas(app);
+    if (changed) redraw_canvas(app);
     return TRUE;
 }
 
@@ -392,27 +411,29 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, App *app) {
     }
 
     if (!app->is_video && !app->is_anim) {
-        int area_w = app->canvas_area ? gtk_widget_get_allocated_width(app->canvas_area) : app->win_w;
-        int area_h = app->canvas_area ? gtk_widget_get_allocated_height(app->canvas_area) : app->win_h;
-        if (area_w <= 1) area_w = app->win_w;
-        if (area_h <= 1) area_h = app->win_h;
+        double target = -1.0;
+        if (event->keyval == GDK_KEY_plus || event->keyval == GDK_KEY_equal || event->keyval == GDK_KEY_KP_Add) {
+            target = 1.2;
+        } else if (event->keyval == GDK_KEY_minus || event->keyval == GDK_KEY_KP_Subtract) {
+            target = 1.0 / 1.2;
+        } else if (event->keyval == GDK_KEY_0 || event->keyval == GDK_KEY_r) {
+            target = 0.0;
+        } else {
+            return FALSE;
+        }
 
+        gboolean changed = FALSE;
         g_mutex_lock(&app->lock);
-        double cur = compute_scale_locked(app, area_w, area_h);
+        if (app->cached_surface) {
+            int area_w = 0, area_h = 0;
+            get_area_size_locked(app, app->canvas_area, &area_w, &area_h);
+            double new_zoom = (target == 0.0) ? 0.0 : compute_scale_locked(app, area_w, area_h) * target;
+            apply_zoom_at_locked(app, new_zoom, area_w * 0.5, area_h * 0.5, area_w, area_h, &changed);
+        }
         g_mutex_unlock(&app->lock);
 
-        if (event->keyval == GDK_KEY_plus || event->keyval == GDK_KEY_equal || event->keyval == GDK_KEY_KP_Add) {
-            set_zoom_at(app, cur * 1.2, area_w * 0.5, area_h * 0.5);
-            return TRUE;
-        }
-        if (event->keyval == GDK_KEY_minus || event->keyval == GDK_KEY_KP_Subtract) {
-            set_zoom_at(app, cur / 1.2, area_w * 0.5, area_h * 0.5);
-            return TRUE;
-        }
-        if (event->keyval == GDK_KEY_0 || event->keyval == GDK_KEY_r) {
-            set_zoom_at(app, 0.0, area_w * 0.5, area_h * 0.5);
-            return TRUE;
-        }
+        if (changed) redraw_canvas(app);
+        return TRUE;
     }
 
     return FALSE;
@@ -428,25 +449,36 @@ static gboolean on_bus_message(GstBus *bus, GstMessage *msg, App *app) {
 }
 
 static void setup_video(App *app, const char *path) {
-    char *uri = g_filename_to_uri(path, NULL, NULL);
-    app->pipeline = gst_element_factory_make("playbin", "player");
+    GstElement *pipeline = gst_element_factory_make("playbin", "player");
     GstElement *sink = gst_element_factory_make("gtksink", "sink");
 
-    if (!app->pipeline || !sink) {
+    if (!pipeline || !sink) {
         g_printerr("Failed to initialize GStreamer (gst-plugins-good/base required)\n");
-        g_free(uri);
+        if (pipeline) gst_object_unref(pipeline);
+        if (sink) gst_object_unref(sink);
         return;
     }
 
+    char *uri = g_filename_to_uri(path, NULL, NULL);
+    if (!uri) {
+        gst_object_unref(pipeline);
+        gst_object_unref(sink);
+        return;
+    }
+
+    app->pipeline = pipeline;
     g_object_get(sink, "widget", &app->video_area, NULL);
     g_object_set(app->pipeline, "uri", uri, "video-sink", sink, NULL);
     g_free(uri);
 
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(app->pipeline));
-    gst_bus_add_watch(bus, (GstBusFunc)on_bus_message, app);
+    app->bus_watch_id = gst_bus_add_watch(bus, (GstBusFunc)on_bus_message, app);
     gst_object_unref(bus);
 
-    gtk_container_add(GTK_CONTAINER(app->window), app->video_area);
+    if (app->video_area) {
+        gtk_container_add(GTK_CONTAINER(app->window), app->video_area);
+        g_object_unref(app->video_area);
+    }
     gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
 }
 
@@ -468,11 +500,9 @@ static void setup_image_async(App *app, const char *path) {
     job->app = app;
     job->path = g_strdup(path);
 
-    GThread *t = g_thread_try_new("mg-load", load_worker_thread, job, NULL);
-    if (!t) {
+    app->load_thread = g_thread_try_new("mg-load", load_worker_thread, job, NULL);
+    if (!app->load_thread) {
         load_worker_thread(job);
-    } else {
-        g_thread_unref(t);
     }
 }
 
@@ -490,13 +520,17 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    gboolean is_video = is_webm(abs_path);
     gtk_init(&argc, &argv);
-    gst_init(&argc, &argv);
+    if (is_video) {
+        gst_init(&argc, &argv);
+    }
 
     App app = {0};
     g_mutex_init(&app.lock);
     app.win_w = 800;
     app.win_h = 600;
+    app.is_video = is_video;
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), argv[1]);
@@ -522,7 +556,6 @@ int main(int argc, char *argv[]) {
     g_signal_connect(app.window, "button-release-event", G_CALLBACK(on_button_release), &app);
     g_signal_connect(app.window, "motion-notify-event", G_CALLBACK(on_motion_notify), &app);
 
-    app.is_video = is_webm(abs_path);
     if (app.is_video) {
         setup_video(&app, abs_path);
     } else {
@@ -534,13 +567,26 @@ int main(int argc, char *argv[]) {
 
     g_mutex_lock(&app.lock);
     app.closing = TRUE;
+    guint idle_id = app.idle_id;
+    app.idle_id = 0;
     g_mutex_unlock(&app.lock);
 
+    if (idle_id) g_source_remove(idle_id);
+    if (app.load_thread) {
+        g_thread_join(app.load_thread);
+        app.load_thread = NULL;
+    }
+    if (app.bus_watch_id) {
+        g_source_remove(app.bus_watch_id);
+        app.bus_watch_id = 0;
+    }
     if (app.pipeline) {
         gst_element_set_state(app.pipeline, GST_STATE_NULL);
         gst_object_unref(app.pipeline);
     }
-    if (app.orig_pixbuf) g_object_unref(app.orig_pixbuf);
+    if (app.grab_cursor) g_object_unref(app.grab_cursor);
+    if (app.cached_surface) cairo_surface_destroy(app.cached_surface);
+    if (app.pending_pixbuf) g_object_unref(app.pending_pixbuf);
     if (app.anim) g_object_unref(app.anim);
     g_mutex_clear(&app.lock);
     free(abs_path);
