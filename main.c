@@ -115,7 +115,7 @@ static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, App *app) {
     int area_w = gtk_widget_get_allocated_width(widget);
     int area_h = gtk_widget_get_allocated_height(widget);
 
-    cairo_set_source_rgb(cr, 0.094, 0.094, 0.094);
+    cairo_set_source_rgb(cr, 0.1098, 0.1294, 0.1412);
     cairo_paint(cr);
 
     g_mutex_lock(&app->lock);
@@ -542,7 +542,71 @@ int main(int argc, char *argv[]) {
         GDK_POINTER_MOTION_MASK);
 
     GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css, "window { background-color: #181818; }", -1, NULL);
+    static const char *theme_css =
+        "window, dialog, messagedialog, .background {"
+        "  background-color: #1c2124;"
+        "  color: #dcd5c9;"
+        "  border: none;"
+        "  border-radius: 0px;"
+        "}"
+        "menu, .menu, .csd menu, popover, .popover {"
+        "  background-color: #23292d;"
+        "  color: #dcd5c9;"
+        "  border: 1px solid #374047;"
+        "  border-radius: 8px;"
+        "  padding: 4px;"
+        "}"
+        "menuitem, modelbutton {"
+        "  color: #dcd5c9;"
+        "  border-radius: 5px;"
+        "  padding: 5px 10px;"
+        "}"
+        "menuitem:hover, modelbutton:hover {"
+        "  background-color: #3b2c2b;"
+        "  color: #f3ece2;"
+        "}"
+        "button {"
+        "  background-color: #2b3338;"
+        "  background-image: none;"
+        "  color: #dcd5c9;"
+        "  border: 1px solid #374047;"
+        "  border-radius: 6px;"
+        "  box-shadow: none;"
+        "}"
+        "button:hover {"
+        "  background-color: #332e2e;"
+        "  border-color: #b46a6a;"
+        "  color: #f0ebe2;"
+        "}"
+        "button:active, button:checked {"
+        "  background-color: #3b2c2b;"
+        "  border-color: #d87a7a;"
+        "  color: #f3ece2;"
+        "}"
+        "scrollbar, scrollbar trough {"
+        "  background-color: transparent;"
+        "  border: none;"
+        "}"
+        "scrollbar slider {"
+        "  background-color: #424c54;"
+        "  border-radius: 999px;"
+        "  min-width: 6px;"
+        "  min-height: 6px;"
+        "  margin: 2px;"
+        "}"
+        "scrollbar slider:hover {"
+        "  background-color: #b46a6a;"
+        "}"
+        "scrollbar slider:active {"
+        "  background-color: #d87a7a;"
+        "}"
+        "tooltip, tooltip.background {"
+        "  background-color: #23292d;"
+        "  color: #dcd5c9;"
+        "  border: 1px solid #374047;"
+        "  border-radius: 6px;"
+        "}";
+    gtk_css_provider_load_from_data(css, theme_css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
         gdk_screen_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
     );
