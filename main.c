@@ -543,6 +543,7 @@ int main(int argc, char *argv[]) {
 
     GtkCssProvider *css = gtk_css_provider_new();
     static const char *theme_css =
+        "* {  font-family: 'Departure Mono', monospace;  font-weight: 700;}"
         "window, dialog, messagedialog, .background {"
         "  background-color: #1c2124;"
         "  color: #dcd5c9;"
@@ -605,7 +606,13 @@ int main(int argc, char *argv[]) {
         "  color: #dcd5c9;"
         "  border: 1px solid #374047;"
         "  border-radius: 6px;"
-        "}";
+        "}"
+        "headerbar, .titlebar {  background-color: #23292d;  background-image: none;  color: #dcd5c9;  border-bottom: 1px solid #374047;  box-shadow: none;}"
+        "headerbar button.titlebutton, .titlebar button.titlebutton {  background-color: transparent;  background-image: none;  border: none;  border-radius: 999px;  box-shadow: none;  color: #dcd5c9;  min-width: 24px;  min-height: 24px;  padding: 0px;  margin: 0px 2px;}"
+        "headerbar button.titlebutton:hover, .titlebar button.titlebutton:hover {  background-color: #343d44;  border: none;  color: #f2f4f8;}"
+        "headerbar button.titlebutton.close, .titlebar button.titlebutton.close {  color: #dcd5c9;  background-color: transparent;  border: none;}"
+        "headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover {  background-color: #d87a7a;  color: #1c2124;}"
+        "headerbar button.titlebutton image, .titlebar button.titlebutton image {  color: inherit;  -gtk-icon-shadow: none;}";
     gtk_css_provider_load_from_data(css, theme_css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
         gdk_screen_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
